@@ -1,0 +1,150 @@
+export default {
+  async fetch(request, env, ctx) {
+    if (request.method !== "POST") return new Response("OK", { status: 200 });
+
+    try {
+      const payload = await request.json();
+      if (!payload.message || !payload.message.text) return new Response("OK", { status: 200 });
+
+      const text = payload.message.text;
+      const chatId = payload.message.chat.id;
+
+      if (text.startsWith("/miniapp") || text.startsWith("/huongdan")) {
+         await sendTelegramMsg(env.BOT_TOKEN, chatId, "Vui lòng mở Mini App để xem chi tiết.", "Markdown");
+         return new Response("OK", { status: 200 });
+      }
+
+      const dateObj = new Date();
+      dateObj.setHours(dateObj.getHours() + 7);
+      const defaultDate = `${String(dateObj.getDate()).padStart(2, '0')}/${String(dateObj.getMonth() + 1).padStart(2, '0')}`;
+      
+      let inputDate = defaultDate, amountText, rawDescription, note = "";
+      
+      let match = text.match(/^(\d{1,2}\/\d{1,2})\s+([+-]?(?:\d+(?:\.\d+)?[kKmM]?|\d+m\d+))\s+(.+?)\s*\((.+?)\)$/);
+      if (match) { 
+        inputDate = match[1]; amountText = match[2]; rawDescription = match[3].trim(); note = match[4].trim(); 
+      } else {
+        match = text.match(/^(\d{1,2}\/\d{1,2})\s+([+-]?(?:\d+(?:\.\d+)?[kKmM]?|\d+m\d+))\s+(.+)$/);
+        if (match) { 
+          inputDate = match[1]; amountText = match[2]; rawDescription = match[3].trim(); 
+        } else {
+          match = text.match(/^([+-]?(?:\d+(?:\.\d+)?[kKmM]?|\d+m\d+))\s+(.+?)\s*\((.+?)\)$/);
+          if (match) { 
+            amountText = match[1]; rawDescription = match[2].trim(); note = match[3].trim(); 
+          } else {
+            match = text.match(/^([+-]?(?:\d+(?:\.\d+)?[kKmM]?|\d+m\d+))\s+(.+)$/);
+            if (match) { 
+              amountText = match[1]; rawDescription = match[2].trim(); 
+            } else {
+              await sendTelegramMsg(env.BOT_TOKEN, chatId, `❌ Sai cú pháp: "${text}"\nVui lòng nhập /huongdan để xem hướng dẫn!`, null);
+              return new Response("OK", { status: 200 });
+            }
+          }
+        }
+      }
+
+      amountText = amountText.toLowerCase();
+      let amount = 0;
+      if (amountText.match(/^(\d+)m(\d+)$/)) {
+         const m = amountText.match(/^(\d+)m(\d+)$/);
+         amount = parseFloat(m[1] + "." + m[2]) * 1000000;
+      } else {
+         const m = amountText.match(/^(\d+(?:\.\d+)?)([km]?)$/);
+         if (m) {
+           amount = parseFloat(m[1]);
+           if (m[2] === "k") amount *= 1000;
+           else if (m[2] === "m") amount *= 1000000;
+         }
+      }
+      amount = Math.round(amount);
+
+      if (!amount || amount <= 0) {
+          await sendTelegramMsg(env.BOT_TOKEN, chatId, `❌ Dòng sai cú pháp: "${text}"\nVui lòng nhập /huongdan để xem hướng dẫn!`, null);
+          return new Response("OK", { status: 200 });
+      }
+
+      const type = amountText.startsWith("+") ? "Thu nhập" : "Chi tiêu";
+      const description = rawDescription.charAt(0).toUpperCase() + rawDescription.slice(1);
+      if (note) note = note.charAt(0).toUpperCase() + note.slice(1);
+      
+      const monthStr = inputDate.split("/")[1];
+      const monthNum = parseInt(monthStr, 10);
+      const y = dateObj.getFullYear();
+      const fakeId = "GD_B" + Date.now().toString().slice(-4); 
+
+      const [kwRes, monthRes] = await Promise.all([
+         fetch(`${env.FIREBASE_URL}/keywords.json`),
+         fetch(`${env.FIREBASE_URL}/transactions/month_${monthNum}.json`)
+      ]);
+      
+      const keywordsData = (await kwRes.json()) || [];
+      const monthData = (await monthRes.json()) || {};
+
+      let categoryDetail = "Khác";
+      let catIcon = "❗";
+      let bestMatchScore = 0;
+      const lowerDesc = rawDescription.toLowerCase().trim();
+
+      keywordsData.forEach(item => {
+        if (!item || !item.keywords) return;
+        const kws = item.keywords.split(',').map(k => k.trim().toLowerCase());
+        kws.forEach(kw => {
+            if (!kw) return;
+            const escapedKeyword = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const regex = new RegExp(`(?:^|\\s)${escapedKeyword}(?:\\s|$)`, 'i');
+            if (regex.test(lowerDesc)) {
+                const score = kw.split(/\s+/).length;
+                if (score > bestMatchScore) {
+                    bestMatchScore = score;
+                    categoryDetail = item.category;
+                    catIcon = item.icon || "❗";
+                }
+            }
+        });
+      });
+
+      const tx = { id: fakeId, date: `${inputDate}/${y}`, type: type, content: description, amount: amount, category: categoryDetail, note: note };
+
+      let totalIncome = type === "Thu nhập" ? amount : 0;
+      let totalExpense = type === "Chi tiêu" ? amount : 0;
+
+      Object.values(monthData).forEach(t => {
+          if (!t) return;
+          if (t.type === "Thu nhập") totalIncome += (parseFloat(t.amount) || 0);
+          if (t.type === "Chi tiêu") totalExpense += (parseFloat(t.amount) || 0);
+      });
+
+      // LƯU FIREBASE
+      await fetch(`${env.FIREBASE_URL}/transactions/month_${monthNum}/${tx.id}.json`, { method: 'PUT', body: JSON.stringify(tx) });
+
+      // GỬI TELEGRAM
+      const typeIcon = type === "Thu nhập" ? "💰" : "💸";
+      let message = `*✅ Đã ghi nhận:*\n*🔢 Mã giao dịch: ${tx.id}*\n*${typeIcon} ${type} - ${description} - ${amount.toLocaleString("vi-VN")} VNĐ*\n*📅 Ngày:* ${inputDate}\n*${catIcon} Phân loại:* ${categoryDetail}\n`;
+      if (note) message += `*📝 Ghi chú:* ${note}\n`;
+      message += `──────────────\n*📊 Tổng thu nhập tháng ${monthStr}:* ${totalIncome.toLocaleString("vi-VN")} VNĐ\n*📉 Tổng chi tiêu tháng ${monthStr}:* ${totalExpense.toLocaleString("vi-VN")} VNĐ`;
+
+      await sendTelegramMsg(env.BOT_TOKEN, chatId, message, "Markdown");
+
+      // SAO LƯU GAS (KHÔNG BẮT CHỜ)
+      const backupTask = fetch(env.GAS_URL, {
+        method: 'POST',
+        body: JSON.stringify({ ...tx, action: 'addTransaction', sheetId: env.SHEET_ID })
+      }).catch(err => console.error(err));
+
+      ctx.waitUntil(backupTask);
+
+      return new Response("OK", { status: 200 });
+
+    } catch (error) {
+      return new Response("Error", { status: 500 });
+    }
+  }
+};
+
+async function sendTelegramMsg(token, chatId, text, parseMode = null) {
+   const payload = { chat_id: chatId, text: text };
+   if (parseMode) payload.parse_mode = parseMode;
+   return fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+   });
+}
